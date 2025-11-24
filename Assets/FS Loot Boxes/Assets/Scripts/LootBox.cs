@@ -1,5 +1,7 @@
 ﻿// © 2019 Flying Saci Game Studio
 // written by Sylker Teles
+// Modified: proximity opening + proximity-with-key + robust player lookup + +40 currency reward
+//           + combined mode (Proximity OR Collision)
 
 using System;
 using UnityEngine;
@@ -11,209 +13,222 @@ using System.Collections.Generic;
 [Serializable]
 public class Loot
 {
-    /// <summary>
-    /// The loot GameObject prefab.
-    /// </summary>
+    /// <summary>The loot GameObject prefab.</summary>
     public GameObject loot;
 
-    /// <summary>
-    /// The loot drop chance. 1 to 100% chance of drop.
-    /// </summary>
-    [Range(0,1)] public float dropChance;
+    /// <summary>The loot drop chance. 0 to 1 (i.e., 0–100%).</summary>
+    [Range(0, 1)] public float dropChance;
 }
 
 /// <summary>
-/// These are the ways you can open the box.
+/// How the box can be opened.
 /// </summary>
-public enum OpeningMethods { OpenOnCollision, OpenOnKeyPress, OpenOnTouch }
+public enum OpeningMethods
+{
+    OpenOnCollision,
+    OpenOnKeyPress,
+    OpenOnTouch,
+    OpenOnProximity,            // auto opens when within openDistance
+    OpenOnProximityKeyPress,    // requires key press when within openDistance
+    OpenOnProximityOrCollision  // NEW: opens on proximity OR collision
+}
 
 /// <summary>
 /// Loot Box class.
 /// </summary>
 public class LootBox : MonoBehaviour
 {
-    /// <summary>
-    /// How should the player open the box?
-    /// </summary>
     public OpeningMethods openingMethod;
 
-    /// <summary>
-    /// You can use a tag for the player that can open the box.
-    /// </summary>
     public string playerTag = "Player";
 
-    /// <summary>
-    /// You can also use a key to open the box. Player must be close.
-    /// </summary>
     public KeyCode keyCode = KeyCode.Space;
 
-    /// <summary>
-    /// Activates the leaping animation.
-    /// </summary>
     public bool bouncingBox = true;
 
-    /// <summary>
-    /// Close the box after player goes away
-    /// </summary>
     public bool closeOnExit;
 
-    /// <summary>
-    /// The loot inside the box. 
-    /// You can use any prefab and set up their drop chance.
-    /// </summary>
+    [Min(0f)] public float openDistance = 5f;
+
     public List<Loot> boxContents = new List<Loot>();
 
-    /// <summary>
-    /// Flags when player is close enough to open the box.
-    /// </summary>
     private bool isPlayerAround;
 
-    /// <summary>
-    /// Flags when the box is open avoiding opening it twice.
-    /// </summary>
-    /// <value><c>true</c> if is open; otherwise, <c>false</c>.</value>
     public bool isOpen { get; set; }
 
-    /// <summary>
-    /// The box animator for leaping, open and close animations.
-    /// </summary>
     Animator animator;
 
-    /// <summary>
-    /// You can call OnBoxOpen and OnBoxClose as events, for
-    /// instance, you can get what's inside the box.
-    /// </summary>
-    public event Action <GameObject[]> OnBoxOpen;
+    public Transform playerTransform;
 
-    // Start is called before the first frame update
+    public event Action<GameObject[]> OnBoxOpen;
+
     void Start()
     {
-        // gets the animator
         animator = GetComponent<Animator>();
 
-        // set the animation to bounce or not
+        if (playerTransform == null)
+        {
+            var playerObj = GameObject.FindGameObjectWithTag(playerTag);
+            if (playerObj) playerTransform = playerObj.transform;
+        }
+
         BounceBox(bouncingBox);
     }
 
-    /// <summary>
-    /// Update this instance.
-    /// </summary>
-    private void Update()
+    void Update()
     {
-        // when player is close enough to open the box
-        if (isPlayerAround)
+        if (playerTransform == null)
         {
-            // in case of Key Press method for opening the box,
-            // waits for a key to be pressed
-            if (Input.GetKey(keyCode)) Open();
+            var p = GameObject.FindGameObjectWithTag(playerTag);
+            if (p) playerTransform = p.transform;
+        }
+
+        // 1) OpenOnKeyPress (collision based)
+        if (openingMethod == OpeningMethods.OpenOnKeyPress && isPlayerAround)
+        {
+            if (Input.GetKeyDown(keyCode)) Open();
+        }
+
+        bool modeUsesProximity =
+            openingMethod == OpeningMethods.OpenOnProximity ||
+            openingMethod == OpeningMethods.OpenOnProximityKeyPress ||
+            openingMethod == OpeningMethods.OpenOnProximityOrCollision;
+
+        if (modeUsesProximity && playerTransform != null)
+        {
+            bool within = IsWithinProximity();
+
+            if (within)
+            {
+                if (openingMethod == OpeningMethods.OpenOnProximity)
+                {
+                    Open();
+                }
+                else if (openingMethod == OpeningMethods.OpenOnProximityKeyPress)
+                {
+                    if (Input.GetKeyDown(keyCode)) Open();
+                }
+                else if (openingMethod == OpeningMethods.OpenOnProximityOrCollision)
+                {
+                    Open();
+                }
+            }
+            else if (closeOnExit && isOpen)
+            {
+                Close();
+            }
         }
     }
 
-    /// <summary>
-    /// Bounces the box.
-    /// </summary>
-    /// <param name="bounceIt">If set to <c>true</c> bounce it.</param>
-    public void BounceBox (bool bounceIt)
+    private bool IsWithinProximity()
     {
-        // flag the animator property "bounce" accordingly
+        Vector3 delta = playerTransform.position - transform.position;
+        return delta.sqrMagnitude <= (openDistance * openDistance);
+    }
+
+    public void BounceBox(bool bounceIt)
+    {
         if (animator) animator.SetBool("bounce", bounceIt);
     }
 
-    /// <summary>
-    /// Open the box.
-    /// </summary>
-    public void Open ()
+    public void Open()
     {
-        // avoid opening when it's already open
         if (isOpen) return;
         isOpen = true;
 
-        // play the open animation
         if (animator) animator.Play("Open");
 
-        // calculates the chance of each loot inside the box
-        // and pupulates a list with all received treasures
-
-        // creates a temp list to store the earned items
         List<GameObject> loots = new List<GameObject>();
 
-        // check each prize in this box
         foreach (Loot loot in boxContents)
         {
-            // roll the dice for a chance to win
             float chance = UnityEngine.Random.Range(0.0f, 1.0f);
-
-            // if win add the item to the temp list
             if (loot.dropChance >= chance)
             {
-                // Debug.Log("You got " + loot.loot.name);
                 loots.Add(loot.loot);
             }
         }
 
-        // empty the box
         boxContents.Clear();
 
-        // calls the OnBoxOpen event and deliver the
-        // earned GameObjects on temp list
         OnBoxOpen?.Invoke(loots.ToArray());
-    }
 
-    /// <summary>
-    /// Close the box
-    /// </summary>
-    public void Close()
-    {
-        // avoid closing when it's already open
-        if (!isOpen) return;
-        isOpen = false;
-
-        // play the close animation
-        if (animator) animator.Play("Close");
-    }
-
-    /// <summary>
-    /// When player touches or click on the treasure box
-    /// </summary>
-    private void OnMouseDown()
-    {
-        // checks if the opening method is OpenOnTouch
-        if (openingMethod != OpeningMethods.OpenOnTouch) return;
-
-        // Open the box.
-        Open();
-    }
-
-    /// <summary>
-    /// When something hits our treasure box.
-    /// </summary>
-    /// <param name="collision">Collision.</param>
-    private void OnCollisionEnter(Collision collision)
-    {
-        // OnCollisionMethod is not for OpenOnTouch method
-        if (openingMethod == OpeningMethods.OpenOnTouch) return;
-
-        // check if the hitting object is our player
-        if (collision.gameObject.tag == playerTag)
+        // Reward currency
+        if (PlayerDataManager.Instance != null)
         {
-            // if the method is OpenOnKeyPress, let's just flag the player as close
-            if (openingMethod == OpeningMethods.OpenOnKeyPress) isPlayerAround = true;
-
-            // otherwise, open the box.
-            else Open();
+            PlayerDataManager.Instance.playerCurrency += 40;
+            UnityEngine.Debug.Log("Treasure opened! +40 currency added.");
         }
     }
 
-    /// <summary>
-    /// When player goes away from box.
-    /// </summary>
-    /// <param name="collision">Collision.</param>
+    public void Close()
+    {
+        if (!isOpen) return;
+        isOpen = false;
+
+        if (animator) animator.Play("Close");
+    }
+
+    private void OnMouseDown()
+    {
+        if (openingMethod != OpeningMethods.OpenOnTouch) return;
+        Open();
+    }
+
+    private void OnCollisionEnter(Collision collision)
+    {
+        if (openingMethod == OpeningMethods.OpenOnTouch) return;
+
+        if (openingMethod == OpeningMethods.OpenOnKeyPress)
+        {
+            if (collision.gameObject.CompareTag(playerTag))
+                isPlayerAround = true;
+            return;
+        }
+
+        if (collision.gameObject.CompareTag(playerTag))
+        {
+            if (openingMethod == OpeningMethods.OpenOnCollision ||
+                openingMethod == OpeningMethods.OpenOnProximityOrCollision)
+            {
+                Open();
+            }
+        }
+    }
+
     private void OnCollisionExit(Collision collision)
     {
-        // flag the player as away.
-        isPlayerAround = false;
+        if (!collision.gameObject.CompareTag(playerTag)) return;
 
-        // if the box is suppose to close on exit, close it
-        if (closeOnExit) Close();
+        if (openingMethod == OpeningMethods.OpenOnKeyPress)
+        {
+            isPlayerAround = false;
+        }
+
+        if (closeOnExit)
+        {
+            if (openingMethod == OpeningMethods.OpenOnCollision)
+            {
+                Close();
+            }
+            else if (openingMethod == OpeningMethods.OpenOnProximityOrCollision)
+            {
+                bool within = playerTransform != null && IsWithinProximity();
+                if (!within) Close();
+            }
+        }
     }
+
+#if UNITY_EDITOR
+    private void OnDrawGizmosSelected()
+    {
+        if (openingMethod == OpeningMethods.OpenOnProximity ||
+            openingMethod == OpeningMethods.OpenOnProximityKeyPress ||
+            openingMethod == OpeningMethods.OpenOnProximityOrCollision)
+        {
+            Gizmos.matrix = Matrix4x4.identity;
+            Gizmos.DrawWireSphere(transform.position, openDistance);
+        }
+    }
+#endif
 }
