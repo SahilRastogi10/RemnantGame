@@ -37,8 +37,8 @@ public class ZombieAI : MonoBehaviour
     public int maxHP = 100;
     int _hp;
 
-    [Header("Weapon Hitbox (Optional)")]
-    public Collider weaponHitbox;
+    [Header("Drop Currency")]
+    public int currencyAmount = 10;
 
     [Header("Root Motion (Optional)")]
     public bool useRootMotion = false;
@@ -88,7 +88,6 @@ public class ZombieAI : MonoBehaviour
     {
         if (!_ready || player == null || state == State.Dead) return;
         if (agent == null || !agent.enabled || !agent.isOnNavMesh) return;
-
         switch (state)
         {
             case State.Idle:
@@ -141,7 +140,6 @@ public class ZombieAI : MonoBehaviour
 
         if (state == State.Patrol && waypoints != null && waypoints.Length > 0)
             agent.SetDestination(waypoints[_wpIndex].position);
-
         _ready = true;
     }
 
@@ -221,7 +219,11 @@ public class ZombieAI : MonoBehaviour
         if (Time.time >= _nextAttackTime)
         {
             _nextAttackTime = Time.time + attackCooldown;
-            if (animator && !string.IsNullOrEmpty(attackTrigger)) animator.SetTrigger(attackTrigger);
+            if (animator && !string.IsNullOrEmpty(attackTrigger))
+            {
+                animator.SetTrigger(attackTrigger);
+                OnAttackHit();
+            }
         }
     }
 
@@ -233,22 +235,14 @@ public class ZombieAI : MonoBehaviour
         else StartChase();
     }
 
-    // ---------- VIRTUAL HOOKS ----------
     public virtual void OnAttackHit()
     {
         if (!player) return;
         if (Vector3.Distance(transform.position, player.position) <= attackDistance + 0.3f)
+        {
             player.GetComponent<PlayerHealth>()?.TakeDamage(attackDamage);
-    }
+        }
 
-    public virtual void OnAttackStart()
-    {
-        if (weaponHitbox) weaponHitbox.enabled = true;
-    }
-
-    public virtual void OnAttackEnd()
-    {
-        if (weaponHitbox) weaponHitbox.enabled = false;
     }
 
     protected virtual void Die()
@@ -264,6 +258,7 @@ public class ZombieAI : MonoBehaviour
             agent.enabled = false;
         }
         _ready = false;
+        PlayerDataManager.Instance.playerCurrency += currencyAmount;
     }
 
     public void OnDeathAnimationComplete()

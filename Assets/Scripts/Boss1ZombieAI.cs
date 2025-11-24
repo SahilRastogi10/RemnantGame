@@ -1,4 +1,5 @@
-﻿using System.Collections;
+﻿using System;
+using System.Collections;
 using UnityEngine;
 using UnityEngine.AI;
 
@@ -19,24 +20,36 @@ public class Boss1ZombieAI : MonoBehaviour
     [SerializeField] string trigDie = "death";
     [SerializeField] string rageStateName = "rage";
     [SerializeField] string idleBlendStateName = "IdleWalkRun";
+    [SerializeField] string chargeStateName = "charge";
     [SerializeField] float rageCrossFade = 0.05f;
+    [SerializeField] string dieStateName = "death";
+
+    // hash
+    int _hashIdle, _hashRage, _hashCharge, _hashMelee, _hashSpike, _hashDie;
 
     [Header("Movement")]
     public float detectRange = 10f;
     public float walkSpeed = 2f;
     public float runSpeed = 4.5f;
 
-    [Header("Melee Attack")]
+    [Header("Melee")]
     public float meleeRange = 2.2f;
+    public float meleeTriggerPadding = 0.25f;
     public int meleeDamage = 25;
 
-    [Header("Charge Attack")]
+    [Header("Charge")]
+    public int chargeDamage = 25;
     [SerializeField] float chargePushSpeed = 12f;
     [SerializeField] float chargeMaxTime = 1.2f;
-    [SerializeField] float chargeStopRange = 1.8f;
-    [SerializeField] float chargeObstacleStopRadius = 0.5f; 
+    [SerializeField] float chargeObstacleStopRadius = 0.5f;
+    [SerializeField] float chargeDistance = 8f;     // 固定衝刺距離
 
-    [Header("Shockwave (Projectile)")]
+    bool _charging;
+    float _chargeEndTime;
+    Vector3 _chargeDir;
+    Vector3 _chargeStartPos;                        // 衝刺起點
+
+    [Header("Shockwave")]
     public Transform shockwaveSpawn;
     public GameObject shockwaveProjectilePrefab;
     public float shockwaveSpeed = 14f;
@@ -45,7 +58,9 @@ public class Boss1ZombieAI : MonoBehaviour
     public float shockwaveHitRadius = 0.3f;
 
     [Header("HP")]
-    public int maxHP = 50; // Kept low so you can kill it easily
+    public int maxHealth = 500;
+    public int currentHealth;
+    public GameObject healthBarUI;
 
     [Header("Skill Cooldown")]
     public float globalSkillCooldown = 5f;
@@ -60,27 +75,30 @@ public class Boss1ZombieAI : MonoBehaviour
     [SerializeField] float repathDistance = 0.6f;
     [SerializeField] float speedDamp = 0.05f;
     [SerializeField] bool useDesiredVelocity = true;
-    Vector3 _lastDest;
     float _nextRepathAt;
 
-    bool _charging;
-    float _chargeEndTime;
+    [Header("Level Trigger")]
+    public GameObject levelTrigger;
 
+    [Header("Drop Currency")]
+    public int currencyAmount = 100;
+
+    [Header("Audio")]
+    public AudioClip rageSfx;
+    [Range(0f, 1f)]
+    public float rageVolume = 1f;
+    public float rageMinDistance = 5f;
+    public float rageMaxDistance = 40f;
+
+    // 攻擊看門狗 / Fallback
     float _attackForceExitAt = 0f;
     [SerializeField] string meleeStateName = "attack";
-    [SerializeField] string chargeStateName = "charge";
     [SerializeField] string spikeStateName = "attackSpike";
 
-    int _hp;
     bool _invincible = true;
     State _state = State.Idle;
     bool _raging;
     float _nextSkillTime;
-    
-    // --- NEW: Variables for Hit Flash ---
-    private SkinnedMeshRenderer meshRenderer;
-    private Color originalColor;
-    // ------------------------------------
 
     void Awake()
     {
@@ -88,7 +106,7 @@ public class Boss1ZombieAI : MonoBehaviour
         if (!animator) animator = GetComponent<Animator>();
         if (!player) player = GameObject.FindGameObjectWithTag("Player")?.transform;
 
-        _hp = maxHP;
+        maxHealth = currentHealth;
 
         if (animator)
         {
@@ -96,6 +114,13 @@ public class Boss1ZombieAI : MonoBehaviour
             animator.updateMode = AnimatorUpdateMode.Normal;
             animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
             animator.SetFloat(speedParam, 0f);
+
+            _hashIdle = !string.IsNullOrEmpty(idleBlendStateName) ? Animator.StringToHash(idleBlendStateName) : 0;
+            _hashRage = !string.IsNullOrEmpty(rageStateName) ? Animator.StringToHash(rageStateName) : 0;
+            _hashCharge = !string.IsNullOrEmpty(chargeStateName) ? Animator.StringToHash(chargeStateName) : 0;
+            _hashMelee = !string.IsNullOrEmpty(meleeStateName) ? Animator.StringToHash(meleeStateName) : 0;
+            _hashSpike = !string.IsNullOrEmpty(spikeStateName) ? Animator.StringToHash(spikeStateName) : 0;
+            _hashDie = !string.IsNullOrEmpty(dieStateName) ? Animator.StringToHash(dieStateName) : 0;
         }
 
         if (agent)
@@ -103,10 +128,12 @@ public class Boss1ZombieAI : MonoBehaviour
             agent.updatePosition = true;
             agent.updateRotation = false;
             agent.isStopped = true;
+
             agent.acceleration = 18f;
             agent.angularSpeed = 720f;
             agent.autoBraking = false;
             agent.stoppingDistance = 1.0f;
+
             if (agent.radius < 0.3f) agent.radius = 0.4f;
             if (agent.height < 1.8f) agent.height = 2.0f;
         }
@@ -115,34 +142,18 @@ public class Boss1ZombieAI : MonoBehaviour
         if (rb) { rb.isKinematic = true; rb.detectCollisions = true; }
     }
 
-    void Start()
-    {
-        // --- NEW: Find the renderer and save color ---
-        meshRenderer = GetComponentInChildren<SkinnedMeshRenderer>();
-        if (meshRenderer != null)
-        {
-            originalColor = meshRenderer.material.color;
-        }
-        // ---------------------------------------------
-
-        // Start the coroutine to fix the "isStopped" error
-        StartCoroutine(InitializeAgent());
-    }
-
-    IEnumerator InitializeAgent()
-    {
-        yield return new WaitForEndOfFrame();
-        EnterIdleState();
-    }
+    void Start() => EnterIdleState();
 
     void EnterIdleState()
     {
         _state = State.Idle;
         _invincible = true;
+
         EnsureAgentOnNavMesh();
         SafeSetStopped(true);
-        if (animator && !string.IsNullOrEmpty(idleBlendStateName))
-            animator.CrossFadeInFixedTime(idleBlendStateName, 0.1f, 0, 0f);
+
+        if (_hashIdle != 0)
+            animator.CrossFadeInFixedTime(_hashIdle, 0.1f, 0, 0f);
     }
 
     void Update()
@@ -152,12 +163,13 @@ public class Boss1ZombieAI : MonoBehaviour
         switch (_state)
         {
             case State.Idle: IdleUpdate(); break;
-            case State.Rage: break; 
+            case State.Rage: break;
             case State.Chase: ChaseUpdate(); break;
             case State.Attack: AttackUpdate(); break;
         }
 
-        if (animator)
+        // 非 Charge 時才推 BlendTree 速度
+        if (animator && !_charging)
         {
             float spd = 0f;
             if (AgentActiveOnNavMesh())
@@ -180,34 +192,51 @@ public class Boss1ZombieAI : MonoBehaviour
         if (_raging) yield break;
         _raging = true;
         _state = State.Rage;
-        if (animator)
+
+        if (rageSfx)
         {
-            if (!animator.HasState(0, Animator.StringToHash(rageStateName)))
-                Debug.LogError("[BossAI] Animator state '" + rageStateName + "' not found on Layer 0.");
-            animator.CrossFadeInFixedTime(rageStateName, rageCrossFade, 0, 0f);
+            AudioSource src = gameObject.AddComponent<AudioSource>();
+            src.clip = rageSfx;
+            src.volume = rageVolume;
+            src.spatialBlend = 1f; // 3D
+            src.minDistance = rageMinDistance;
+            src.maxDistance = rageMaxDistance;
+            src.rolloffMode = AudioRolloffMode.Linear;
+            src.Play();
+            Destroy(src, rageSfx.length);
         }
-        yield return WaitForStateToFinish(rageStateName);
+
+        if (_hashRage != 0)
+            animator.CrossFadeInFixedTime(_hashRage, rageCrossFade, 0, 0f);
+        else
+            Debug.LogError("[BossAI] Rage state name not found on Animator.");
+
+        yield return WaitForStateToFinish(_hashRage);
+
         _invincible = false;
+
         EnsureAgentOnNavMesh();
         SafeSetStopped(false);
-        if (player) { SafeSetDestination(player.position); _lastDest = player.position; }
+        if (player) { SafeSetDestination(player.position); }
+
         _nextRepathAt = 0f;
         _nextSkillTime = Time.time + 1.0f;
         _state = State.Chase;
+        if (healthBarUI != null) healthBarUI.SetActive(true);
     }
 
-    IEnumerator WaitForStateToFinish(string stateName, int layer = 0, float doneNormTime = 0.98f)
+    IEnumerator WaitForStateToFinish(int stateHash, int layer = 0, float doneNormTime = 0.98f)
     {
         while (true)
         {
             var info = animator.GetCurrentAnimatorStateInfo(layer);
-            if (info.IsName(stateName) && !animator.IsInTransition(layer)) break;
+            if (info.shortNameHash == stateHash && !animator.IsInTransition(layer)) break;
             yield return null;
         }
         while (true)
         {
             var info = animator.GetCurrentAnimatorStateInfo(layer);
-            if (info.IsName(stateName) && !animator.IsInTransition(layer) && info.normalizedTime >= doneNormTime)
+            if (info.shortNameHash == stateHash && !animator.IsInTransition(layer) && info.normalizedTime >= doneNormTime)
                 break;
             yield return null;
         }
@@ -217,22 +246,25 @@ public class Boss1ZombieAI : MonoBehaviour
     {
         EnsureAgentOnNavMesh();
         SafeSetStopped(false);
+
         if (Time.time >= _nextRepathAt && AgentActiveOnNavMesh())
         {
             _nextRepathAt = Time.time + chaseRepathInterval;
+
             if (player)
             {
                 Vector3 want = player.position;
                 if (!agent.hasPath || (agent.destination - want).sqrMagnitude > repathDistance * repathDistance)
                 {
                     agent.SetDestination(want);
-                    _lastDest = want;
                 }
             }
         }
+
         float dist = player ? Vector3.Distance(transform.position, player.position) : Mathf.Infinity;
         if (AgentActiveOnNavMesh())
             agent.speed = (dist > 6f) ? runSpeed : walkSpeed;
+
         if (player)
         {
             Vector3 dir = player.position - transform.position; dir.y = 0f;
@@ -242,19 +274,29 @@ public class Boss1ZombieAI : MonoBehaviour
                 transform.rotation = Quaternion.RotateTowards(transform.rotation, target, 720f * Time.deltaTime);
             }
         }
+
+        // 技能時機（此示例先固定觸發 Charge）
         if (Time.time >= _nextSkillTime)
         {
-            int roll = Random.Range(0, 3);
-            if (roll == 0) TriggerSkill(trigMelee);
-            else if (roll == 1) TriggerSkill(trigCharge);
-            else TriggerSkill(trigSpike);
+            float meleeTriggerRange = meleeRange + meleeTriggerPadding;
+            if (dist <= meleeTriggerRange)
+            {
+                // 距離夠 → 直接執行近戰
+                TriggerSkill(trigMelee);
+            }
+            else
+            {
+                // 距離不夠 → 在 衝刺 / 衝擊波 中二選一
+                if (UnityEngine.Random.value < 0.5f) TriggerSkill(trigCharge);
+                else TriggerSkill(trigSpike);
+            }
             _nextSkillTime = Time.time + globalSkillCooldown;
         }
     }
 
     void AttackUpdate()
     {
-        if (player)
+        if (!_charging && player)
         {
             Vector3 dir = player.position - transform.position; dir.y = 0f;
             if (dir.sqrMagnitude > 0.0001f)
@@ -263,41 +305,71 @@ public class Boss1ZombieAI : MonoBehaviour
                 transform.rotation = Quaternion.RotateTowards(transform.rotation, q, 720f * Time.deltaTime);
             }
         }
+
         if (_charging)
         {
             if (AgentActiveOnNavMesh()) agent.isStopped = true;
-            Vector3 toPlayer = (player ? (player.position - transform.position) : transform.forward);
-            toPlayer.y = 0f;
-            if (toPlayer.sqrMagnitude > 0.0001f) toPlayer.Normalize();
-            transform.position += toPlayer * chargePushSpeed * Time.deltaTime;
-            if (Physics.SphereCast(transform.position + Vector3.up * 0.5f, chargeObstacleStopRadius, toPlayer, out var hit, 0.8f, ~0, QueryTriggerInteraction.Ignore))
+
+            // 固定朝衝刺方向前進（不再追玩家）
+            transform.rotation = Quaternion.LookRotation(_chargeDir);
+
+            if (_hashCharge != 0)
             {
-                EndChargeToChase();
+                var st = animator.GetCurrentAnimatorStateInfo(0);
+                if (!animator.IsInTransition(0) && st.shortNameHash != _hashCharge)
+                    animator.CrossFadeInFixedTime(_hashCharge, 0.05f, 0, 0f);
+            }
+
+            transform.position += _chargeDir * chargePushSpeed * Time.deltaTime;
+
+            if (AgentActiveOnNavMesh()) agent.nextPosition = transform.position;
+
+            if (player && Vector3.Distance(transform.position, player.position) <= 1.8f)
+            {
+                player.GetComponent<PlayerHealth>()?.TakeDamage(chargeDamage);
+                StopCharge();
                 return;
             }
-            float dist = player ? Vector3.Distance(transform.position, player.position) : Mathf.Infinity;
-            if (dist <= chargeStopRange || Time.time >= _chargeEndTime)
+
+            // 碰撞提前終止
+            if (Physics.SphereCast(transform.position + Vector3.up * 0.5f, chargeObstacleStopRadius, _chargeDir,
+                out var hit, 0.8f, ~0, QueryTriggerInteraction.Ignore))
             {
-                EndChargeToChase();
+                StopCharge();
                 return;
             }
+
+            // 以「沿衝刺方向的位移」判斷是否到達距離上限或時間上限
+            float traveled = Vector3.Dot(transform.position - _chargeStartPos, _chargeDir);
+            if (traveled >= chargeDistance || Time.time >= _chargeEndTime)
+            {
+                StopCharge();
+                return;
+            }
+
             return;
         }
+
         if (_attackForceExitAt > 0f && Time.time >= _attackForceExitAt)
         {
             _attackForceExitAt = 0f;
             BackToChase();
             return;
         }
+
         var info = animator.GetCurrentAnimatorStateInfo(0);
-        bool inAtk = info.IsName(meleeStateName) || info.IsName(chargeStateName) || info.IsName(spikeStateName);
+        bool inAtk =
+            info.shortNameHash == _hashMelee ||
+            info.shortNameHash == _hashCharge ||
+            info.shortNameHash == _hashSpike;
+
         if (!animator.IsInTransition(0) && inAtk && info.normalizedTime >= 0.98f)
         {
             BackToChase();
         }
     }
 
-    void EndChargeToChase()
+    void StopCharge()
     {
         _charging = false;
         BackToChase();
@@ -313,6 +385,9 @@ public class Boss1ZombieAI : MonoBehaviour
             if (player) SafeSetDestination(player.position);
         }
         animator.speed = 1f;
+
+        if (_hashIdle != 0)
+            animator.CrossFadeInFixedTime(_hashIdle, 0.08f, 0, 0f);
     }
 
     void TriggerSkill(string trig)
@@ -322,75 +397,151 @@ public class Boss1ZombieAI : MonoBehaviour
         animator.ResetTrigger(trigCharge);
         animator.ResetTrigger(trigSpike);
         animator.SetTrigger(trig);
+
         animator.speed = 1f;
-        if (AgentActiveOnNavMesh()) agent.ResetPath();
+
+        if (AgentActiveOnNavMesh())
+            agent.ResetPath();
+
         _attackForceExitAt = Time.time + 2.5f;
+    }
+
+    public event Action<int, int> OnHealthChanged;
+
+    void NotifyHealthChanged()
+    {
+        OnHealthChanged?.Invoke(currentHealth, maxHealth);
     }
 
     public void TakeDamage(int dmg)
     {
         if (_state == State.Dead) return;
+
         if (_state == State.Idle && _invincible)
         {
             StartCoroutine(TriggerRage());
             return;
         }
-        if (_invincible) return;
-        _hp -= dmg;
-        
-        // --- NEW: Start the Red Flash ---
-        StartCoroutine(FlashRed());
-        // --------------------------------
 
-        if (_hp <= 0)
+        if (_invincible) return;
+
+        currentHealth -= dmg;
+        NotifyHealthChanged();
+        if (currentHealth <= 0)
         {
-            _hp = 0; 
+            currentHealth = 0;
             _state = State.Dead;
-            if (agent) agent.enabled = false; 
+
+            if (AgentActiveOnNavMesh())
+            {
+                agent.isStopped = true;
+                agent.ResetPath();
+                agent.enabled = false;
+            }
+
+            var col = GetComponent<Collider>();
+            if (col) col.enabled = false;
+
+            animator.ResetTrigger(trigMelee);
+            animator.ResetTrigger(trigCharge);
+            animator.ResetTrigger(trigSpike);
             animator.SetTrigger(trigDie);
-            Destroy(gameObject, 5f); 
+
+            if (_hashDie != 0) StartCoroutine(DespawnOnAnimDone(_hashDie, 0));
+            else StartCoroutine(DespawnAfterSeconds(3.0f));
         }
     }
 
-    // ========== Animation Events ========
-    public void OnMeleeStart() { if (AgentActiveOnNavMesh()) agent.isStopped = true; }
+    // ===== Animation Events =====
+    public void OnDeathEnd()
+    {
+        if (_state != State.Dead) return;
+        if (levelTrigger != null) levelTrigger.SetActive(true);
+        if (healthBarUI != null) healthBarUI.SetActive(false);
+        PlayerDataManager.Instance.playerCurrency += currencyAmount;
+        Destroy(gameObject);
+    }
+
+    public void OnMeleeStart()
+    {
+        if (AgentActiveOnNavMesh()) agent.isStopped = true;
+
+        float meleeTriggerRange = meleeRange + meleeTriggerPadding;
+        if (player && Vector3.Distance(transform.position, player.position) > meleeTriggerRange + 0.05f)
+        {
+            BackToChase();
+        }
+    }
+
     public void OnMeleeHit()
     {
-        // Removed PlayerHealth check to avoid dependency errors if you don't have it yet
-        // if (!player) return;
-        // player.GetComponent<PlayerHealth>()?.TakeDamage(meleeDamage);
+        if (!player) return;
+        if (Vector3.Distance(transform.position, player.position) <= meleeRange + 0.4f)
+            player.GetComponent<PlayerHealth>()?.TakeDamage(meleeDamage);
     }
     public void OnMeleeEnd() => BackToChase();
+
+    // Charge 起手
     public void OnChargeStart()
     {
+        if (_charging) return;
+
         _charging = true;
         _chargeEndTime = Time.time + chargeMaxTime;
-        if (AgentActiveOnNavMesh()) agent.isStopped = true;
+
+        // 固定用當下 forward 作為衝刺方向與距離參考
+        _chargeStartPos = transform.position;
+        _chargeDir = transform.forward;
+        _chargeDir.y = 0f;
+        if (_chargeDir.sqrMagnitude < 0.0001f) _chargeDir = transform.forward;
+        _chargeDir.Normalize();
+
+        if (AgentActiveOnNavMesh())
+        {
+            agent.isStopped = true;
+            agent.ResetPath(); // 確保不再嘗試跟隨玩家
+        }
+
+        transform.rotation = Quaternion.LookRotation(_chargeDir);
+
+        if (_hashCharge != 0)
+            animator.CrossFadeInFixedTime(_hashCharge, 0.05f, 0, 0f);
     }
+
+    // Shockwave
     public void OnShockwaveEmit()
     {
-        if (!shockwaveProjectilePrefab) { return; }
+        if (!shockwaveProjectilePrefab)
+        {
+            Debug.LogWarning($"{name}: shockwaveProjectilePrefab not assigned.", this);
+            return;
+        }
+
         Vector3 origin = shockwaveSpawn ? shockwaveSpawn.position : transform.position + Vector3.up * 1.0f;
         Vector3 dir = player ? (player.position + Vector3.up * 0.9f - origin) : transform.forward;
-        dir.y = 0f; 
+        dir.y = 0f;
         if (dir.sqrMagnitude < 0.0001f) dir = transform.forward;
         dir.Normalize();
+
         var go = Instantiate(shockwaveProjectilePrefab, origin, Quaternion.LookRotation(dir, Vector3.up));
+        var proj = go.GetComponent<ShockwaveProjectile>();
+        if (!proj) proj = go.AddComponent<ShockwaveProjectile>();
+        proj.Initialize(dir, shockwaveSpeed, shockwaveDamage, shockwaveLife, shockwaveHitRadius, this);
     }
     public void OnShockwaveEnd() => BackToChase();
 
-    // =========== Utility Functions =============
+    // ===== utils =====
     bool AgentActiveOnNavMesh() => agent && agent.enabled && agent.isOnNavMesh;
+
     void EnsureAgentOnNavMesh()
     {
         if (!agent) return;
         if (!agent.enabled) agent.enabled = true;
+
         if (!agent.isOnNavMesh && autoWarpToNavMesh)
         {
             if (NavMesh.SamplePosition(transform.position, out var hit, warpProbeRadius, NavMesh.AllAreas))
-            {
                 agent.Warp(hit.position);
-            }
             else
             {
                 var probe = transform.position + Vector3.up * 0.5f;
@@ -399,37 +550,40 @@ public class Boss1ZombieAI : MonoBehaviour
             }
         }
     }
-    void SafeSetStopped(bool stopped) { if (AgentActiveOnNavMesh()) agent.isStopped = stopped; }
-    bool SafeSetDestination(Vector3 pos) { if (AgentActiveOnNavMesh()) return false; return agent.SetDestination(pos); }
 
-#if UNITY_EDITOR
-    void OnGUI()
+    void SafeSetStopped(bool stopped)
     {
-        if (!agent) return;
-        if (!agent.isOnNavMesh || !agent.enabled)
-        {
-            GUI.Label(new Rect(15, 15, 560, 80), "Agent initializing...");
-            return;
-        }
-        string s =
-            "STATE=" + _state + " inv=" + _invincible + "\n" +
-            "enabled=" + agent.enabled + " onNav=" + agent.isOnNavMesh + " stopped=" + agent.isStopped + "\n" +
-            "hasPath=" + agent.hasPath + " pending=" + agent.pathPending + " status=" + agent.pathStatus + "\n" +
-            "vel=" + (AgentActiveOnNavMesh() ? agent.velocity.magnitude.ToString("F2") : "0.00") +
-            " destDist=" + (agent.hasPath ? agent.remainingDistance.ToString("F2") : "-");
-        GUI.Label(new Rect(15, 15, 560, 80), s);
+        if (AgentActiveOnNavMesh())
+            agent.isStopped = stopped;
     }
-#endif
 
-    // --- NEW: The function to change color ---
-    IEnumerator FlashRed()
+    bool SafeSetDestination(Vector3 pos)
     {
-        if (meshRenderer == null) yield break;
-        
-        meshRenderer.material.color = Color.red; 
-        
-        yield return new WaitForSeconds(0.1f); 
-        
-        meshRenderer.material.color = originalColor; 
+        if (!AgentActiveOnNavMesh()) return false;
+        return agent.SetDestination(pos);
+    }
+
+    IEnumerator DespawnOnAnimDone(int stateHash, int layer, float doneNormTime = 0.98f)
+    {
+        while (true)
+        {
+            var st = animator.GetCurrentAnimatorStateInfo(layer);
+            if (st.shortNameHash == stateHash && !animator.IsInTransition(layer)) break;
+            yield return null;
+        }
+        while (true)
+        {
+            var st = animator.GetCurrentAnimatorStateInfo(layer);
+            if (st.shortNameHash == stateHash && !animator.IsInTransition(layer) && st.normalizedTime >= doneNormTime)
+                break;
+            yield return null;
+        }
+        Destroy(gameObject);
+    }
+
+    IEnumerator DespawnAfterSeconds(float seconds)
+    {
+        yield return new WaitForSeconds(seconds);
+        Destroy(gameObject);
     }
 }
